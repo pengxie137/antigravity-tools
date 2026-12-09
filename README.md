@@ -1,6 +1,6 @@
 # antigravity-tools
 
-Antigravity 本地判定面补丁工具集。三个脚本，各管一段，互不重叠。
+Antigravity 本地判定面补丁 + 服务端判定自检工具集。四个脚本，各管一段，互不重叠。
 
 > 这些工具只改**本地文件字节**。服务端按源 IP 判定的拒绝（`UNSUPPORTED_LOCATION` / `SUBSCRIPTION_REQUIRED`）改不了，见 §边界。
 
@@ -11,6 +11,7 @@ Antigravity 本地判定面补丁工具集。三个脚本，各管一段，互�
 | `agpatch.mjs` | **补丁引擎**。幂等、只读优先、等长替换（绝不改文件长度，避免破坏 PE / 签名） |
 | `agpatch-watch.mjs` | **守门**。指纹变化检测 → 重打 → 复核 → 原来在跑就重开。常驻循环或单次检查 |
 | `fix-antigravity-launchers.ps1` | **快捷方式修复**。把 updater 改坏的 `.lnk` 重新指回带环境注入的 launcher |
+| `check-region.mjs` | **服务端判定自检**。换号/换节点前打一次 `loadCodeAssist`，把位置 / 客户端 / 账号三类拒绝翻译成人话与退出码 |
 
 ## 三个补丁点
 
@@ -64,6 +65,21 @@ pwsh -File fix-antigravity-launchers.ps1 -VbsPath ... -ExtraRoots 'D:\Desktop'
 
 `-VbsPath` 也可用环境变量 `AGY_LAUNCHER_VBS` 提供。退出码：`0` 完成、`3` launcher 缺失、`4` exe 缺失。
 
+```bash
+# 换号 / 换节点前：先问服务端「这个 IP 能不能用」（只读，不改任何文件）
+node check-region.mjs
+
+# 机器可读（便于在换号脚本里做闸门）
+node check-region.mjs --json
+
+# 只测客户端实际用的 daily endpoint，跳过出口 IP 查询
+node check-region.mjs --endpoint daily --no-ip
+```
+
+退出码：`0` 可以换号、`2` 位置被封（**换节点，别换号**）、`3` token 失效、`4` 探针身份不匹配、`5` 网络不通、`6` 其他 HTTP 错误、`7` 无可用 tier。
+
+**用旧账号的 token 也能测节点** —— 位置判定与具体账号无关，所以「换号之前先测」是有效且推荐的做法。`--endpoint` 也接受完整 URL（`http://127.0.0.1:8080`），便于自测或指向自定义网关。
+
 ## 为什么需要 launcher 注入
 
 裸起 `Antigravity.exe` 会丢两样东西（实测）：
@@ -75,7 +91,7 @@ updater 会把 Start Menu 的 `.lnk` 改回裸 exe，所以需要 `fix-antigravi
 
 ## 可移植性
 
-三个脚本都用环境变量解析路径（`USERPROFILE` / `LOCALAPPDATA` / `APPDATA` / `ProgramData`），**没有硬编码用户名或机器路径**。`fix-antigravity-launchers.ps1` 的 launcher 路径由 `-VbsPath` 传入。
+四个脚本都用环境变量解析路径（`USERPROFILE` / `LOCALAPPDATA` / `APPDATA` / `ProgramData`），**没有硬编码用户名或机器路径**。`fix-antigravity-launchers.ps1` 的 launcher 路径由 `-VbsPath` 传入。
 
 ## 边界（重要）
 
@@ -88,13 +104,22 @@ updater 会把 Start Menu 的 `.lnk` 改回裸 exe，所以需要 `fix-antigravi
 | `403 SUBSCRIPTION_REQUIRED` / `#3501` | 服务端按账号 license 判 | **否**。换号或买订阅 |
 | 客户端 `ineligible` 判定 | 本地 `hasValidAuth` 分支 | **是**（`manager` 补丁） |
 
-判断是本地还是服务端，最快的办法：
+判断是本地还是服务端，最快的办法是跑 `node check-region.mjs`。手写 curl 也能做，但 **`metadata` 三个字段缺一不可**：
 
 ```bash
-curl -s -X POST 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist' \
+curl -s -X POST 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist' \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"metadata":{"pluginType":"GEMINI"}}'
+  -d '{"metadata":{"pluginType":"CLOUD_CODE","ideName":"antigravity","ideType":"ANTIGRAVITY"}}'
 ```
+
+**别只发 `pluginType`**（尤其别用 `GEMINI`）。实测对比：
+
+| 请求 metadata | 服务端回 | 容易误读成 |
+|---|---|---|
+| `{pluginType:"GEMINI"}` | `ineligibleTiers[].reasonCode = UNSUPPORTED_CLIENT` | 「这个号废了」 |
+| `{pluginType:"CLOUD_CODE", ideName:"antigravity", ideType:"ANTIGRAVITY"}` | `200`，`ineligibleTiers: []` | —— |
+
+同一个账号、同一个 IP，只因为 metadata 不同，前者报「This client is no longer supported for Gemini Code Assist for individuals，请迁移到 Antigravity」，后者全绿。这是踩过的坑，别拿错误的探针结论去判断账号。
 
 响应里出现 `ineligibleTiers` + `reasonCode` → 服务端拒，补丁无用；响应正常但客户端报错 → 才是本地判定，补丁有戏。
 
@@ -106,7 +131,7 @@ curl -s -X POST 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist' 
 
 ## 环境
 
-- Windows，Node.js ≥ 18（`agpatch-watch.mjs` 用 ESM + `child_process`）
+- Windows，Node.js ≥ 18（`agpatch-watch.mjs` 用 ESM + `child_process`；`check-region.mjs` 用内置 `fetch` + `AbortSignal.timeout`）
 - `fix-antigravity-launchers.ps1` 需 PowerShell 7（用 `[CmdletBinding()]` 与 `-LiteralPath`）
 
 ## License
