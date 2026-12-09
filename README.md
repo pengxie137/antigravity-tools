@@ -1,6 +1,6 @@
 # antigravity-tools
 
-Antigravity 本地判定面补丁 + 服务端判定自检工具集。四个脚本，各管一段，互不重叠。
+Antigravity 本地判定面补丁 + 服务端判定自检 + 插件加载自检工具集。五个脚本，各管一段，互不重叠。
 
 > 这些工具只改**本地文件字节**。服务端按源 IP 判定的拒绝（`UNSUPPORTED_LOCATION` / `SUBSCRIPTION_REQUIRED`）改不了，见 §边界。
 
@@ -12,6 +12,7 @@ Antigravity 本地判定面补丁 + 服务端判定自检工具集。四个脚�
 | `agpatch-watch.mjs` | **守门**。指纹变化检测 → 重打 → 复核 → 原来在跑就重开。常驻循环或单次检查 |
 | `fix-antigravity-launchers.ps1` | **快捷方式修复**。把 updater 改坏的 `.lnk` 重新指回带环境注入的 launcher |
 | `check-region.mjs` | **服务端判定自检**。换号/换节点前打一次 `loadCodeAssist`，把位置 / 客户端 / 账号三类拒绝翻译成人话与退出码 |
+| `check-hooks.mjs` | **插件加载自检**。扫插件目录校验 `plugin.json` 与 `hooks.json` 形态，把「插件装了但钩子全不生效」提前抓出来。纯只读 |
 
 ## 三个补丁点
 
@@ -80,6 +81,64 @@ node check-region.mjs --endpoint daily --no-ip
 
 **用旧账号的 token 也能测节点** —— 位置判定与具体账号无关，所以「换号之前先测」是有效且推荐的做法。`--endpoint` 也接受完整 URL（`http://127.0.0.1:8080`），便于自测或指向自定义网关。
 
+```bash
+# 插件钩子加载自检（纯只读，不执行任何 hook、不改任何插件文件）
+node check-hooks.mjs
+
+# 用户插件目录 + 内置插件目录一起扫
+node check-hooks.mjs --all
+
+# 看每个插件每个事件的形态判定
+node check-hooks.mjs --verbose
+
+# 指定别的插件根目录（可重复）
+node check-hooks.mjs --dir "C:\path\to\plugins"
+
+# 接 CI：连 WARN / INFO 也算失败
+node check-hooks.mjs --strict
+```
+
+退出码：`0` 全部可加载、`2` 有致命问题（该插件 hooks 会被**整份丢弃**）、`3` 目录或插件不存在、`4` 仅警告、`5` 参数错误。
+
+## 插件的 hooks 形态（踩过的坑）
+
+插件装好了、面板里也在，但它的钩子完全不生效（防漂移锚点、锁守卫、提交门禁全静默失效）。原因通常不是插件坏了，而是 `hooks.json` 里某个事件的**形态**写错：
+
+> `hooks.go:350] failed to parse hooks for plugin at <dir>: invalid hook "<组名>": PreInvocation[0]: command hook must specify 'command'`
+
+这条日志有误导性 —— 报的是「缺 command」，但真正的 command 明明写在里层。真因是外层多包了一层 `{"hooks":[...]}`，语言服务器把外壳当 hook 本体去读 command，读不到就**把整份 hooks.json 丢弃**，该插件四类钩子一起不加载。
+
+形态规则（实测，两类事件要求相反）：
+
+| 事件 | 形态 | 正确写法 |
+|---|---|---|
+| `PreToolUse` / `PostToolUse` | **GROUP**（必须有 `matcher` 外壳） | `[ { "matcher": "run_command\|edit_file", "hooks": [ {type,command,timeout} ] } ]` |
+| `PreInvocation` / `PostInvocation` / `Stop` / `SubagentStop` / `SessionStart` / `SessionEnd` / `UserPromptSubmit` / `Notification` / `PreCompact` | **FLAT**（必须扁平，禁止外壳） | `[ { "type": "command", "command": "...", "timeout": 5 } ]` |
+
+一句话记：**工具调用类要 `matcher` 分组，生命周期类直接扁着写**。把 FLAT 类写成 GROUP 形态，就是上面那条日志。
+
+错误 → 正确的 diff：
+
+```diff
+  "maga-anchors": {
+    "PreToolUse": [ { "matcher": "...", "hooks": [ {...} ] } ],   ← 外壳正确
+    "Stop": [ { "type": "command", "command": "..." } ],          ← 扁平正确
+-   "PreInvocation": [ { "hooks": [ { "type":"command", "command":"..." } ] } ]
++   "PreInvocation": [ { "type": "command", "command": "...", "timeout": 5 } ]
+  }
+```
+
+改完**不需要重启**：语言服务器每轮都重读 `hooks.json`，`language_server.log` 里那句 `failed to parse hooks` 消失即生效。UI 面板若还挂着旧快照，`Ctrl+Shift+P` → `Reload Window`。
+
+`check-hooks.mjs` 把这套规则固化成可跑自检，覆盖：
+
+- `hooks.json` / `plugin.json` JSON 合法性
+- 顶层是组名层还是事件表（两种都支持）
+- 每个事件的形态是否符合上表（`GROUP` / `FLAT` / 混用）
+- 每个 hook 的 `type` 是否存在且为 `command`、`command` 是否非空、`timeout` 是否为数字
+- `command` 里引用的脚本 / exe 是否真实存在（相对路径按插件目录解析；PATH 里的裸命令不判）
+- 组名与 `plugin.name` 不一致、缺 `version` / `displayName` —— 归为 INFO，**实测不影响加载**
+
 ## 为什么需要 launcher 注入
 
 裸起 `Antigravity.exe` 会丢两样东西（实测）：
@@ -91,7 +150,7 @@ updater 会把 Start Menu 的 `.lnk` 改回裸 exe，所以需要 `fix-antigravi
 
 ## 可移植性
 
-四个脚本都用环境变量解析路径（`USERPROFILE` / `LOCALAPPDATA` / `APPDATA` / `ProgramData`），**没有硬编码用户名或机器路径**。`fix-antigravity-launchers.ps1` 的 launcher 路径由 `-VbsPath` 传入。
+五个脚本都用环境变量解析路径（`USERPROFILE` / `LOCALAPPDATA` / `APPDATA` / `ProgramData`），**没有硬编码用户名或机器路径**。`fix-antigravity-launchers.ps1` 的 launcher 路径由 `-VbsPath` 传入；`check-hooks.mjs` 的插件根目录由 `--dir` 覆盖。
 
 ## 边界（重要）
 
@@ -131,7 +190,7 @@ curl -s -X POST 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAs
 
 ## 环境
 
-- Windows，Node.js ≥ 18（`agpatch-watch.mjs` 用 ESM + `child_process`；`check-region.mjs` 用内置 `fetch` + `AbortSignal.timeout`）
+- Windows，Node.js ≥ 18（`agpatch-watch.mjs` 用 ESM + `child_process`；`check-region.mjs` 用内置 `fetch` + `AbortSignal.timeout`；`check-hooks.mjs` 只用 `node:fs` / `node:path`，无网络无依赖）
 - `fix-antigravity-launchers.ps1` 需 PowerShell 7（用 `[CmdletBinding()]` 与 `-LiteralPath`）
 
 ## License
